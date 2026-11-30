@@ -282,8 +282,8 @@ class EventsManager:
         #   fp.write(np.asarray(self.disarm, '<i8').data)
         return
 
-    def trigger(self, timestamp):
-        self._create_or_extend_timestamp('T0', (timestamp,))
+    def trigger(self, timestamp: np.ndarray):
+        self._create_or_extend_timestamp('T0', timestamp)
 
     def device(self, name, timestamp, value):
         self._create_or_extend_pairs(name, np.array([timestamp]), np.array([value]))
@@ -298,9 +298,9 @@ class EventsManager:
     def get_detectors(self):
         return dict((k, v) for k, v in self._fields.items() if k.startswith('detector_'))
 
-    def _create_or_extend_timestamp(self, name, events):
+    def _create_or_extend_timestamp(self, name, events: np.ndarray):
         data = self._fields.setdefault(name, [])
-        data.extend(events)
+        data.append(events)
 
     def _create_or_extend_pairs(self, name, timestamp: np.ndarray, value: np.ndarray):
         #print("extend {name} pairs", events)
@@ -309,7 +309,7 @@ class EventsManager:
         data["value"].append(value)
 
 
-def event_cleanup(entry, raw_events, datapath=""):
+def event_cleanup(entry, raw_events: EventsManager, datapath=""):
     """
     Translate the events from event manager into a form that can be fed to
     rebinning. That means converting pixels into detector index values,
@@ -319,10 +319,24 @@ def event_cleanup(entry, raw_events, datapath=""):
     """
     instrument = util.lookup_instrument(entry)
     cleanup_fn = cleanup.CLEANUP_FNS.get(instrument, None)
-    if cleanup_fn is not None:
-        return cleanup_fn(entry, raw_events, datapath=datapath)
+    if cleanup_fn is None:
+        raise NotImplementedError(f"Do not yet support events for {instrument}")
 
-    raise NotImplementedError(f"Do not yet support events for {instrument}")
+    cleaned_events = cleanup_fn(entry, raw_events, datapath=datapath)
+
+    triggers = raw_events._fields.get("T0", None)
+    if triggers:
+        triggers_array = np.concatenate(triggers)
+        # this assumes triggers are sorted in time (no reason to think they wouldn't be):
+        start_idx = np.searchsorted(triggers_array, raw_events.arm, side='left')
+        stop_idx = np.searchsorted(triggers_array, raw_events.disarm, side='right')
+        # print("trimming triggers", start_idx, stop_idx, len(triggers_array), raw_events.arm, raw_events.disarm, "")
+        cleaned_events['T0'] = triggers_array[start_idx:stop_idx] - raw_events.start[0]
+
+    # TODO: adjust device timestamps
+
+    return cleaned_events
+
 
 def get_schema_id_confluent_prefix(message: ConsumerRecord):
     """ this function assumes version is encoded in Confluent payload prefix, if it exists"""
@@ -371,7 +385,7 @@ def process_trigger(message, db: EventsManager):
     record = decoder(message)
     trigger_str, timestamp = record['syncType'], record['timestamp']
     if trigger_str == "T0":
-        db.trigger(timestamp)
+        db.trigger(np.array([timestamp]))
 
 def process_detector(message: ConsumerRecord, db: EventsManager):
     # neutron_detector-value schema id is originally 2 (default)
@@ -560,6 +574,7 @@ def _fetch_events_for_point(consumer, entry, point, timeout_ms=100):
     # next detector bank. Instead we process each topic-partition individually
     # so we can stop when we've reached the last message for the given nexus
     # file on that detector bank.
+    from .decoders import parse_sync_batch_3
 
     if "DAS_logs/counter/eventStartTime" not in entry:
         entry_start_time = parse_timestamp(entry['start_time'])
@@ -604,29 +619,58 @@ def _fetch_events_for_point(consumer, entry, point, timeout_ms=100):
     search_stop = disarm_time // 1000000  # ns -> ms
     # TODO: need to keep track of previously retrieved offsets so we don't
     # have to search the whole stream, can put bounds (sqlite?)
-    stream = stream_history(consumer, topic, search_start, search_stop, timeout_ms=500)
+    stream = stream_history(consumer, topic, search_start, search_stop, timeout_ms=timeout_ms)
+
     for message_batch in stream:
+        # Accumulate raw bytes for THIS batch only
+        sync_buffers_schema_3 = []
+
         for message in message_batch:
             schema_id = get_schema_id(message, default=1)
+
+            if schema_id == 3:
+                buf = message.value()
+                if buf:
+                    sync_buffers_schema_3.append(buf)
+                continue
+
+            # Fallback for schema 1
             decoder = get_decoder(schema_id)
             record = decoder(message)
-            # TODO: check fenceposts. If arm=gate_on=gate_off=disarm what happens?
-            if record['timestamp'] < arm_time:
-                continue
-            if record['timestamp'] > disarm_time:
-                break
-            if record['syncType'] == "GATE_ON":
-                # print(f"eventStartTime: {arm_time}, GATE ON: {record['timestamp']}, difference: { record['timestamp']-arm_time } (ns)")
-                # print("GATE_ON", message, record)
-                start_times.append(record['timestamp'])
-            elif record['syncType'] == "GATE_OFF":
-                # print(f"eventStopTime: {disarm_time}, GATE OFF: {record['timestamp']}, difference: { record['timestamp']-disarm_time } (ns)")
-                # print("GATE_OFF", message, record)
-                stop_times.append(record['timestamp'])
-            elif record['syncType'] == "TO_SYNC":
-                db.trigger(record['timestamp'])
-            else:
-                raise ValueError(f"Unknown trigger type {record['syncType']}")
+            syncType = record['syncType']
+
+            if syncType in ("GATE_ON", "GATE_OFF"):
+                timestamp = record['timestamp']
+
+                if timestamp < arm_time:
+                    continue
+                if timestamp > disarm_time:
+                    break
+
+                if syncType == "GATE_ON":
+                    start_times.append(timestamp)
+                elif syncType == "GATE_OFF":
+                    stop_times.append(timestamp)
+
+            elif syncType == "TO_SYNC":
+                db.trigger(np.asarray([record['timestamp']], dtype='int64'))
+
+        # Process the aggregated schema 3 messages for the current batch
+        if sync_buffers_schema_3:
+            raw_bytes = b''.join(sync_buffers_schema_3)
+            gate_on_times, gate_off_times, to_sync_times = parse_sync_batch_3(
+                np.frombuffer(raw_bytes, dtype=np.uint8)
+            )
+
+            # Filter gate events to strictly fall within arm/disarm boundaries
+            valid_gate_on = gate_on_times[(gate_on_times >= arm_time) & (gate_on_times <= disarm_time)]
+            valid_gate_off = gate_off_times[(gate_off_times >= arm_time) & (gate_off_times <= disarm_time)]
+
+            start_times.extend(valid_gate_on.tolist())
+            stop_times.extend(valid_gate_off.tolist())
+
+            if len(to_sync_times) > 0:
+                db.trigger(to_sync_times)
 
     if len(start_times) != len(stop_times):
         warnings.warn(f"Gate mismatch: {len(start_times)} GATE_ON, {len(stop_times)} GATE_OFF found in [{arm_time}-{disarm_time}]")
@@ -639,7 +683,7 @@ def _fetch_events_for_point(consumer, entry, point, timeout_ms=100):
         #no gate_off found, use disarm_time
         logger.warning(f"no GATE_OFF found, using disarm_time={disarm_time}")
         stop_times = [disarm_time] # fall back to disarm time if no stop_time in stream
-    
+
     db.set_times(start_times, stop_times, arm_time, disarm_time)
 
     for start_time, stop_time in zip(start_times, stop_times):

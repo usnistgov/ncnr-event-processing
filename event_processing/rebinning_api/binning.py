@@ -1,12 +1,102 @@
 import logging
+
 import numpy as np
 import scipy.integrate
 from numba import njit, prange
+from uncertainties import ufloat as U # For formatting values with uncertainties
 
 from . import models
 
 # Use the logger from uvicorn so we get pretty formatting
 logger = logging.getLogger("uvicorn.error")
+
+def time_linbins(metadata, start=None, end=None, interval=None, nbins=None, mask=None, point=0):
+    # TODO: not sure if it is a good idea to make time bins contingent on mask
+    # Reasons against: if you are applying the same bins across a number of
+    # measurements but one of them has a bad region of data, you don't want the
+    # bin edges to suddenly jump for one of the datasets. Much better to just
+    # return NaN for that datapoint so your data is square. Leave the masking
+    # default off for now. Anyway, the UI will have the limits and can choose
+    # to prompt the user in odd situations.
+    if False and mask is not None:
+        mask_start = mask.edges[0, 0]
+        mask_end = mask.edges[-1, 1]
+        # Default start/end to mask limits if we have masking.
+        if start is None:
+            start = mask_start
+        if end is None:
+            end = mask_end
+    if interval is None and nbins is None:
+        nbins = 10
+    edges = _lin_edges(metadata.duration, start, end, interval, nbins)
+    bins = models.TimeBins(edges=edges, mask=mask)
+    return bins
+
+def strobe_linbins(duration, start=None, end=None, interval=None, nbins=None, mask=None, point=0,
+        hysteresis=False, trigger_override=None, offset=0.):
+    edges = _lin_edges(duration, start, end, interval=interval, nbins=nbins)
+    bins = models.StrobeBins(edges=edges-offset, mask=mask, hysteresis=hysteresis, triggers=trigger_override)
+    return bins
+
+def sweep_linbins(metadata, start=None, end=None, nbins=100, mask=None, point=0,
+        hysteresis=False):
+    if metadata.sweep is None:
+        raise TypeError("Cannot do sweep binning when not sweeping a motor")
+    device = metadata.sweep.device
+    if start is None:
+        start = metadata.sweep.start
+    if end is None:
+        end = metadata.sweep.end
+    edges = np.linspace(start, end, nbins+1)
+    bins = models.DeviceBins(edges=edges, mask=mask, hysteresis=hysteresis, device=device)
+    return bins
+
+def env_linbins(metadata, device, start=None, end=None, interval=None, nbins=None, mask=None, point=0,
+        hysteresis=False):
+    if device not in metadata.logs:
+        raise TypeError(f"Cannot bin against {device} when values are not tracked")
+    if start is None:
+        start = metadata.logs[device].min
+    if end is None:
+        end = metadata.logs[device].max
+
+    if nbins is not None:
+        edges = np.arange(start, end, nbins+1)
+    elif interval is not None:
+        nbins = (end - start) // interval
+        edges = np.arange(start, end+interval, interval)
+        if edges[-2] == duration: # last bin is full so don't need a partial bin more
+            edges = edges[:-1]
+    else:
+        raise TypeError("Must specify one of interval or nbins for edges")
+    bins = models.SweepBins(edges=edges, mask=mask, hysteresis=hysteresis, device=device)
+    return bins
+
+def _lin_edges(duration, start, end, interval=None, nbins=None) -> models.vector:
+    print(f"_lin_edges {duration=} {start=} {end=} {interval=} {nbins=}")
+    if start is None:
+        start = 0
+    elif start < 0:
+        start = duration + start
+    if end is None:
+        end = duration
+    elif end < 0:
+        end = duration + end
+
+    if start == end:
+        raise ValueError(f"No bin range for lin bins {start=} {end=} {duration=}")
+
+    if nbins is not None:
+        edges = np.linspace(start, end, nbins+1)
+    elif interval is not None:
+        edges = np.arange(start, end+interval, interval)
+        if edges[-2] == duration: # last bin is full so don't need a partial bin more
+            edges = edges[:-1]
+    else:
+        raise TypeError("Must specify one of interval or nbins for edges")
+
+    return edges
+
 
 def bin(entry, point, bins:models.Bins, events):
     """
@@ -27,10 +117,17 @@ def bin(entry, point, bins:models.Bins, events):
 
     # Convert detectors from area to linear or point as necessary
     result['detectors'] = _squeeze_detectors(result['detectors'])
-    # Extract monitor into a separate reult
+
+    # Extract monitor into a separate result
+    # If the monitor isn't emitting events we instead divvy the total monitor
+    # by the relative count time for each bin.
     monitor = result['detectors'].pop('monitor', None)
     if monitor is not None:
         result['monitor'] = monitor
+    else:
+        total_monitors = entry["control/monitor_counts"][point]
+        total_counts = entry["control/count_time"][point]
+        result['monitor'] = total_monitors * result['count_time']/total_counts
 
     return result
 
@@ -55,6 +152,9 @@ def _bin_by_time(events, edges):
     edges = np.asarray(edges*1e9, 'int64')
     result = {}
     result['mode'] = 'time'
+
+    # Calculate and print trigger stats. Warn if the data contains triggers.
+    trigger_stats(events, window=None)
 
     #print("by time", events)
     detectors = events['detectors']
@@ -231,6 +331,47 @@ def _numba_binning_parallel_aligned(bins, edges, ts_aligned, x_aligned, y_aligne
 # explore/histogram_backends.py.
 hist = _hist_numba
 
+def trigger_stats(events, window=None):
+    """
+    *window* is the histogram window in nanoseconds, if any.
+    """
+    triggers = events.get('T0', None)
+
+    if triggers is None or len(triggers) == 0:
+        stats = { "n": 0 }
+    elif len(triggers) == 1:
+        stats = { "n": 1 }
+    else:
+        delta = np.diff(triggers)
+        # Allow the last bin to be 5% too short
+        dt_mean, dt_std = delta.mean(), delta.std(ddof=1)
+        dt_min, dt_max = delta.min(), delta.max()
+        stats = {
+            "n": len(triggers),
+            "min": dt_min/1e9,
+            "max": dt_max/1e9,
+            "mean": dt_mean/1e9,
+            "dev": dt_std/1e9,
+            #"units": "s",
+        }
+
+        if dt_mean < 900:
+            scale, units = 1, 'ns'
+        elif dt_mean < 900_000:
+            scale, units = 1e-3, 'μs'
+        elif dt_mean < 900_000_000:
+            scale, units = 1e-6, 'ms'
+        else:
+            scale, units = 1e-9, 's'
+        period = U(dt_mean, dt_std)*scale
+        print(f"Trigger period: {period:uS} {units} ({100*dt_std/dt_mean:.2f}% variation) over {len(triggers)} triggers, ΔΤ in [{dt_min*scale:.1f}, {dt_max*scale:.1f}] {units}")
+        if not window:
+            logger.warning(f"Ignoring T0 signals in strobed measurement: n={len(triggers)} period={period:uS} {units}")
+        elif dt_min < window:
+            logger.warning(f"Triggers too close together: period={period:uS} {units}, histogram window={window*scale:.1f} {units}, ΔT min={delta.min()*scale} {units}")
+
+    return stats
+
 def _bin_strobed(events, edges):
     # TODO: does not support masking
     # TODO: use stobed with one trigger for time binning?
@@ -239,43 +380,39 @@ def _bin_strobed(events, edges):
     result = {}
     result['mode'] = 'strobe'
 
-    # Shift the T0 to an arbitrary phase point
+    # Shift the T0 to an arbitrary phase point. If the first edge is
+    # negative, this will include the events before the T0 trigger.
     offset = edges[0]
     edges -= offset # edges is new, so we can update in place with -=
 
-    triggers = events.get('triggers', None)
-    if not triggers:
-        raise ValueError("Missing trigger information in datastream")
+    triggers = events.get('T0', None)
+    if triggers is None or not len(triggers):
+        raise ValueError("Missing T0 trigger information in datastream")
 
     # TODO: can we update data from the cache inplace?
     triggers = triggers + offset # Don't use += because triggers might be reused
 
-    if len(triggers) > 1:
-        delta = np.diff(triggers)
-        trigger_stats = dict(
-            n=len(triggers),
-            min=delta.min()/1e9, 
-            max=delta.max()/1e9, 
-            mean=delta.mean()/1e9,
-            dev=delta.std(ddof=1)/1e9,
-        )
-        result['trigger'] = trigger_stats
-
-    result['count_time'] = len(triggers)*np.diff(edges)*1e-9
+    # Calculate and print trigger stats. Warn if window is too large.
+    result["trigger"] = trigger_stats(events, window=edges[-1])
 
     detectors = events.get('detectors', {})
-    binned = {}
+    binned_detectors = {}
     for name, detector in detectors.items():
         dims, ts, x, y = detector['dims'], detector['ts'], detector['x'], detector['y']
         #print(f"binning {name} {dims} events={len(ts)} bins={len(edges)-1}")
-        ##print(edges[:5], edges[-5:])
-        #print(edges)
         nx, ny = dims
-        index = np.searchsorted(edges, ts-triggers)
-        data = np.zeros((nx, ny, nbins+2), 'int32')
-        np.add.at(data, (x, y, index), 1)
-        binned[name] = data[:, :, 1:-1]
-        print(f"{name} {dims} bins={len(edges)-1} events={len(ts):<8d} keeping={binned[name].sum():<8d}")
+        # Use triggers[1:] because searchsorted returns the prior interval.
+        trigger_index = np.searchsorted(triggers[1:], ts)
+        ts_relative = ts - triggers[trigger_index]
+        #print(f"{trigger_index=} {triggers[:10]=} {ts[:10]=} {ts_relative[:10]=}")
+        bin_index = np.searchsorted(edges, ts_relative)
+        data = np.zeros((nbins+2, nx, ny), 'int32')
+        np.add.at(data, (bin_index, x, y), 1)
+        binned_detectors[name] = data[1:-1, :, :]
+        #print(f"strobed {name} {dims} bins={len(edges)-1} events={len(ts):<8d} keeping={binned_detectors[name].sum():<8d}")
+
+    result['detectors'] = binned_detectors
+    result['count_time'] = len(triggers)*np.diff(edges)*1e-9
 
     devices = events.get("devices", {})
     if not devices:
