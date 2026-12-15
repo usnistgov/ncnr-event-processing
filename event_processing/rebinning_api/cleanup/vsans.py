@@ -4,6 +4,7 @@ import typing
 
 from .util import travel_time, FWHM_to_sigma
 from ..memlog import log_mem
+
 if typing.TYPE_CHECKING:
     from ..event_capture import EventsManager, CleanedEvents
 
@@ -16,91 +17,95 @@ def extra_detector_distance(x: int | np.ndarray, y: int | np.ndarray):
     # TODO: add actual pixel-by-pixel additional distance?
     return 0.0
 
-def to_detector_indices(pixel_ids: np.ndarray):
-    y = pixel_ids >> 16
-    x = pixel_ids & 0xFFFF
-    return x, y
+TO_CENTIMETERS = {
+    "mm": 0.1,
+    "cm": 1.0,
+    "m": 0.01,
+    "": 1.0,
+    b"mm": 0.1,
+    b"cm": 1.0,
+    b"m": 0.01,
+    b"": 1.0,
+}
 
-import numpy as np
-
+def as_str(s):
+    return s.decode() if isinstance(s, bytes) else s
 
 def calculate_pixel_distances(nxdetector, detector_name: str, dims):
     """
     Calculates the exact sample-to-detector distance for each pixel.
-    
+
     Returns:
         pixel_distances (np.ndarray): A 2D array of distances in **centimeters (cm)** with shape (dim_x, dim_y).
     """
     dimX, dimY = dims[0], dims[1]
-    
-    # Base Z distance from sample to the center of the detector plane (in cm)
-    z = nxdetector['distance'][0]
+
+    def get_as_cm(fieldname):
+        field = nxdetector[fieldname]
+        if 'units' not in field.attrs:
+            raise ValueError(f"{nxdetector}[{fieldname}] has no 'units' attribute.")
+        scale = TO_CENTIMETERS[field.attrs['units']]
+        return field[0]*scale
+
+    # Base Z distance from sample to the center of the detector plane
+    z = get_as_cm('distance')
     if 'setback' in nxdetector:
-        z += nxdetector['setback'][0] # setback is also in cm
+        z += get_as_cm('setback')
 
     if detector_name.endswith("_B"):
         # Back detector special handling
-        # cal_x and cal_y are already stored in cm
-        x_pixel_size = nxdetector['cal_x'][0]
-        y_pixel_size = nxdetector['cal_y'][0]
-        
+        x_pixel_size = get_as_cm('cal_x')
+        y_pixel_size = get_as_cm('cal_y')
+
         # Beam center is calculated in cm
-        beam_center_x = x_pixel_size * nxdetector['beam_center_x'][0]
-        beam_center_y = y_pixel_size * nxdetector['beam_center_y'][0]
-        
+        beam_center_x = x_pixel_size * get_as_cm('beam_center_x')
+        beam_center_y = y_pixel_size * get_as_cm('beam_center_y')
+
         realDistX = 0.5 * x_pixel_size # cm
         realDistY = 0.5 * y_pixel_size # cm
     else:
         # Front/Middle detectors (L, R, T, B panels)
-        orientation = nxdetector['tube_orientation'][0]
-        if isinstance(orientation, bytes):
-            orientation = orientation.decode('utf-8')
+        orientation = as_str(nxdetector['tube_orientation'][0])
         orientation = orientation.upper()
-        
+
         # spatial_calibration coefficients (coeffs) are in millimeters (mm)
-        coeffs = nxdetector['spatial_calibration'][()]
-        
-        # beam_center_x and beam_center_y are stored natively in cm
-        beam_center_x = nxdetector['beam_center_x'][0]
-        beam_center_y = nxdetector['beam_center_y'][0]
-        
-        # panel_gap is in mm, so we divide by 10.0 to convert to cm
-        panel_gap = nxdetector['panel_gap'][0] / 10.0  
-        
+        coeffs = nxdetector['spatial_calibration'][()] / 10.0
+
+        beam_center_x = get_as_cm('beam_center_x')
+        beam_center_y = get_as_cm('beam_center_y')
+
+        panel_gap = get_as_cm('panel_gap')
+
         lateral_offset = 0.0
         vertical_offset = 0.0
-        
+
         if orientation == "VERTICAL":
-            # x_pixel_size is in mm, converted to cm
-            x_pixel_size = nxdetector['x_pixel_size'][0] / 10.0 
+            x_pixel_size = get_as_cm('x_pixel_size')
             # coeffs[1][0] acts as the y pixel size in mm, converted to cm
-            y_pixel_size = coeffs[1][0] / 10.0 
-            # lateral_offset is natively stored in cm (no conversion needed)
-            lateral_offset = nxdetector['lateral_offset'][0] 
+            y_pixel_size = coeffs[1][0]
+            lateral_offset = get_as_cm('lateral_offset')
         else:
             # coeffs[1][0] acts as the x pixel size in mm, converted to cm
-            x_pixel_size = coeffs[1][0] / 10.0
-            # y_pixel_size is in mm, converted to cm
-            y_pixel_size = nxdetector['y_pixel_size'][0] / 10.0 
-            # vertical_offset is natively stored in cm (no conversion needed)
-            vertical_offset = nxdetector['vertical_offset'][0] 
-            
+            x_pixel_size = coeffs[1][0]
+            y_pixel_size = get_as_cm('y_pixel_size')
+            vertical_offset = get_as_cm('vertical_offset')
+
         pos_key = detector_name[-1]
-        
+
         # Calculate real-space offsets based on panel position (all output variables in cm)
         # coeffs[0][0] is the spatial calibration offset in mm, so divide by 10.0 to get cm
         if pos_key == 'T':
-            realDistX = coeffs[0][0] / 10.0 
+            realDistX = coeffs[0][0]
             realDistY = 0.5 * y_pixel_size + vertical_offset + panel_gap / 2.0
         elif pos_key == 'B':
-            realDistX = coeffs[0][0] / 10.0
+            realDistX = coeffs[0][0]
             realDistY = vertical_offset - (dimY - 0.5) * y_pixel_size - panel_gap / 2.0
         elif pos_key == 'L':
             realDistX = lateral_offset - (dimX - 0.5) * x_pixel_size - panel_gap / 2.0
-            realDistY = coeffs[0][0] / 10.0
+            realDistY = coeffs[0][0]
         elif pos_key == 'R':
             realDistX = x_pixel_size * 0.5 + lateral_offset + panel_gap / 2.0
-            realDistY = coeffs[0][0] / 10.0
+            realDistY = coeffs[0][0]
         else:
             raise ValueError(f"Unknown position key {pos_key} for {detector_name}")
 
@@ -110,14 +115,14 @@ def calculate_pixel_distances(nxdetector, detector_name: str, dims):
 
     # Generate full 2D panel grid arrays
     X_grid, Y_grid = np.indices((dimX, dimY))
-    
+
     # X and Y absolute coordinate arrays for every pixel (in cm)
     X = X_grid * x_pixel_size + x0_pos
     Y = Y_grid * y_pixel_size + y0_pos
-    
+
     # Calculate total 3D hypotenuse distance for each pixel: sqrt(X^2 + Y^2 + Z^2) (in cm)
     pixel_distances = np.sqrt(X**2 + Y**2 + z**2)
-    
+
     return pixel_distances
 
 def get_detector_ending(orig_x):
@@ -159,8 +164,8 @@ def cleanup(entry, raw_events: "EventsManager", datapath=""):
 
     # TODO: caller has datapath
     cycle = "*"
-    proposal = entry["DAS_logs/experiment/proposalId"][0]
-    filename = entry["DAS_logs/trajectoryData/fileName"][0]
+    proposal = as_str(entry["DAS_logs/experiment/proposalId"][0])
+    filename = as_str(entry["DAS_logs/trajectoryData/fileName"][0])
     datapath = f"vsans/{cycle}/{proposal}/data/{filename}.nxs.ngv" if not datapath else datapath
     # TODO: need to associated redpanda detector number with nexus detector field
     start = raw_events.start[0]
@@ -232,7 +237,7 @@ def cleanup(entry, raw_events: "EventsManager", datapath=""):
 
         distance = nxdetector["distance"][0] # cm
         distance_table = calculate_pixel_distances(nxdetector, detector_name, dims)
-        
+
         logger.debug(f"detector {detector_name} distance: {distance}")
         logger.debug(f"distance table: min={distance_table.min()} max={distance_table.max()}")
 
@@ -344,7 +349,7 @@ def cleanup(entry, raw_events: "EventsManager", datapath=""):
             bits_to_shave = max(0, sigma_bits - EXTRA_BITS)
             if bits_to_shave > 0:
                 logger.debug(f"Shaving {bits_to_shave} bits from ts_sigma, because minimum is {ts_sigma_stats['min']}")
-            
+
                 # 3. Bit Shave: Shift right to drop the lowest bits, then left to restore magnitude
                 # Example: 101101 >> 3 = 101; 101 << 3 = 101000
                 times = (times >> bits_to_shave) << bits_to_shave
@@ -370,11 +375,12 @@ def cleanup(entry, raw_events: "EventsManager", datapath=""):
 
             detectors[detector_name] = dict(dims=dims, ts=np.zeros(0, dtype='int64'), ts_sigma=np.zeros(0, dtype='int64'), x=np.zeros(0, dtype='int64'), y=np.zeros(0, dtype='int64'))
 
+    # TODO: generic across instruments?
     # Treat the monitor as a detector named "monitor" so that we don't need
     # special handling during rebinning.
     monitors = raw_events._fields.get("monitors", [])
     if monitors:
-        detectors['monitor'] = dict(dims=(1,1), ts=np.asarray(monitors, dtype='int64'), x=0, y=0)
+        detectors['monitor'] = dict(dims=(1,1), ts=np.asarray(monitors, dtype='int64')-start, x=0, y=0)
 
     raw_events._cleaned_fields = events
     # print(f"cleaned_events: {events}")

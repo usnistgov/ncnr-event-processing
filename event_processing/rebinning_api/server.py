@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import base64
 from collections import deque
@@ -68,7 +69,8 @@ app = FastAPI()
 # Mount the static files directory
 current_path = Path(__file__).parent
 static_path = current_path.parent / "rebinning_client" / "web-client" / "dist"
-
+# TODO: allow cli commands to operate without server running
+# The following condition allows us to run the cli from a branch without rebuilding the client.
 if static_path.exists():
     app.mount("/static", StaticFiles(directory=static_path, html=True), name="frontend")
 
@@ -173,12 +175,7 @@ def get_metadata(request: models.Measurement):
     replacement = nexus_util.nexus_detector_replacement(entry)
     #print("detector data links", replacement)
     detectors = list(replacement.keys())
-    # TODO: determine mode for sweep device and triggers
-    event_mode = 'time' # not written yet... this is the default
-    trigger_interval = 0.0
-    # TODO: lookup sweep controls from nexus file
     logs = {}
-    sweep = None
 
     # TODO: If no event data then return an API exception
 
@@ -190,20 +187,17 @@ def get_metadata(request: models.Measurement):
         # timestamp=isoparser().isoparse(timestamp),
         timestamp=timestamp,
         duration=duration,
-        trigger_interval=trigger_interval,
         detectors=detectors,
         logs=logs,
-        event_mode=event_mode,
-        sweep=sweep,
     )
     return reply
 
 # ===================================
 @app.post("/summary_time")
 def get_summary_time(request: models.SummaryTimeRequest):
-    return get_summary(request.measurement, request.bins)
+    return _get_summary(request.measurement, request.bins)
 
-def get_summary(measurement, bins):
+def _get_summary(measurement, bins):
     result = bin_events(measurement, bins, summary=True)
     devices = {}
     monitor = None
@@ -411,15 +405,38 @@ def ensure_cleaned_events(measurement: models.Measurement, entry, hst_files: lis
     event_capture.event_cleanup(entry, raw_events)
     events = raw_events._cleaned_fields
     meta = dict(start=raw_events.start, stop=raw_events.stop, arm=raw_events.arm, disarm=raw_events.disarm)
-    event_cache.save_cleaned_events(measurement, entry.name, events, meta=meta)
-    print(f"{tic()-T0:.6f}: cached events to disk")
+    try:
+        event_cache.save_cleaned_events(measurement, entry.name, events, meta=meta)
+        print(f"{tic()-T0:.6f}: cached events to disk")
+    except Exception as e:
+        logger.warning(f"Could not cache events!")
+
     return events
 
+def get_description(entry):
+    """
+    Get the entry description from the trajectory data.
+    """
+    trajectoryData = entry["DAS_logs/trajectoryData"]
+    # VSANS uses the description field for the configuration map value.
+    # The stateDescription field is a better description.
+    if "stateDescription" in trajectoryData:
+        description = trajectoryData["stateDescription"][0]
+    elif "description" in trajectoryData:
+        description = trajectoryData["description"][0]
+    else:
+        description = ""
+    if isinstance(description, bytes):
+        description = description.decode('utf-8')
+    return description
 
-def bin_events(measurement: models.Measurement, bins: models.TimeBins, summary=False):
-    from timeit import default_timer as tic; T0 = tic()
-    if bins.mode != "time":
-        raise NotImplementedError("only time-mode binning implemented for now")
+
+def bin_events(measurement: models.Measurement, bins: models.TimeBins|models.StrobeBins, summary=False):
+    from timeit import default_timer as tic
+
+    T0 = tic()
+    #if bins.mode != "time":
+    #    raise NotImplementedError("only time-mode binning implemented for now")
 
     key = (request_key(measurement), request_key(bins))
     #print("Key:", key)
@@ -432,9 +449,9 @@ def bin_events(measurement: models.Measurement, bins: models.TimeBins, summary=F
         try:
             # CRUFT: we are allowing some old vsans histograms to run for demo purposes.
             # Skipped when reading events from a local cache, since that path already
-            # handles old-format vsans files via the full event_cleanup/binning pipeline.            
+            # handles old-format vsans files via the full event_cleanup/binning pipeline.
             events = ensure_cleaned_events(measurement, entry)
-            print(f"{tic()-T0:.6f}: binning")
+            print(f"{tic()-T0:.6f}: binning {measurement.filename} [{get_description(entry)}]")
             result = binning.bin(entry, measurement.point, bins, events)
             print(f"{tic()-T0:.6f}: binned")
             #binned = _bin_by_time(entry, events, bins)
@@ -505,14 +522,12 @@ def request_key(request):
 # TODO: how do we clear the cache when upgrading the application?
 
 def check(filename=None, verbose=False):
-    from . import client
-
     if filename is None:
         filename = "sans68869.nxs.ngv"
     measurement = models.Measurement(filename=filename)
     metadata = get_metadata(measurement)
     if verbose: print("metadata", metadata)
-    bins = client.time_linbins(metadata, interval=5)
+    bins = binning.time_linbins(metadata, interval=5)
     #print("num bins", bins.edges.size)
     request = models.SummaryTimeRequest(measurement=measurement, bins=bins)
     summary = get_summary_time(request)
@@ -536,7 +551,6 @@ def check2():
         event_capture.fetch_events_for_file(consumer, nexusfile, datapath=path)
 
 def check3():
-    from . import client
     # event_capture.setup()
     # path = "vsans/202102/27861/data"
     # nexusfile = "sans72110.nxs.ngv"
@@ -544,7 +558,7 @@ def check3():
     nexusfile = "sans72222.nxs.ngv"
     measurement = models.Measurement(filename=nexusfile, path=path, point=0)
     metadata = get_metadata(measurement)
-    bins = client.time_linbins(metadata, interval=501)
+    bins = binning.time_linbins(metadata, interval=501)
     request = models.SummaryTimeRequest(measurement=measurement, bins=bins)
     reply = get_timebin_nexus(request)
     with open('/tmp/end-to-end.hdf', 'wb') as fd:
@@ -579,29 +593,64 @@ def configure_data_source(cache: str = None, refresh: bool = False, auto_hst_fil
     data_cache.configure(CACHE_ROOT)
     event_cache.configure(CACHE_ROOT)
 
-def cli_rebin(filename: str, path: str, preview: bool = False, interval: int = None, nbins: int = None, events_file: str = None, split: bool = False):
+def parse_time(value: str | float) -> float:
+    """Parse a time specification with optional SI prefix.
+    Supports seconds (s), milliseconds (ms), microseconds (us or μs), nanoseconds (ns).
+    If unit is omitted, defaults to seconds.
+
+    Returns seconds as float.
+    """
+    if isinstance(value, (int, float)):
+        # Assume already in seconds (e.g., default numeric defaults)
+        return float(value)
+    import re
+    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([a-zμ]*)\s*", value)
+    if not m:
+        raise argparse.ArgumentTypeError(f"Invalid time value: '{value}'")
+    num = float(m.group(1))
+    unit = m.group(2).lower()
+    # Default unit is milliseconds if none provided
+    if unit == "ms":
+        factor = 1e-3
+    elif unit == "" or unit == "s":
+        factor = 1.0
+    elif unit in ("us", "µs", "μs"):
+        factor = 1e-6
+    elif unit == "ns":
+        factor = 1e-9
+    else:
+        raise argparse.ArgumentTypeError(f"Unrecognized time unit: '{unit}'")
+    return num * factor
+
+def cli_rebin(args: argparse.Namespace):
     """Handles the CLI execution for rebinning or launching the preview."""
-    if preview:
+    if args.preview:
         import webbrowser
         # Launch the Vue application. Ensure your frontend server port matches!
-        url = f"http://localhost:8080/?filename={filename}&path={path}"
+        url = f"http://localhost:8080/?filename={args.filename}&path={args.path}"
         print(f"Opening preview in browser: {url}")
         webbrowser.open(url)
         return
 
-    from . import client
-    print(f"Loading measurement for {filename}...")
-    measurement = models.Measurement(filename=filename, path=path, point=0)
+    print(f"Loading measurement for {args.filename}...")
+    measurement = models.Measurement(filename=args.filename, path=args.path, point=0)
 
     print("Fetching metadata...")
     metadata = get_metadata(measurement)
 
-    if interval is not None:
-        print(f"Generating bins with interval {interval}...")
+    if args.interval is not None:
+        print(f"Generating bins with interval {args.interval} seconds...")
     else:
-        print(f"Generating {nbins or 10} bins...")
-    bins = client.time_linbins(metadata, interval=interval, nbins=nbins)
-    request = models.SummaryTimeRequest(measurement=measurement, bins=bins, split=split)
+        print(f"Generating {args.nbins or 10} bins...")
+    # Convert time arguments (already parsed to seconds)
+    if args.t0_length > 0:
+        duration = args.t0_length
+        offset = args.t0_offset  # seconds
+        interval = args.interval if args.interval else None
+        bins = binning.strobe_linbins(duration, interval=interval, nbins=args.nbins, offset=offset)
+    else:
+        bins = binning.time_linbins(metadata, interval=args.interval, nbins=args.nbins)
+    request = models.SummaryTimeRequest(measurement=measurement, bins=bins, split=args.split)
 
     print("Processing events and generating Nexus output (this may take a moment)...")
     try:
@@ -665,7 +714,6 @@ def open_preview(host: str = 'localhost', port: int = 8000, filename: str = '', 
     threading.Thread(target=wait_and_open, daemon=True).start()
 
 def main():
-    import argparse
     parser = argparse.ArgumentParser(description='Event processing server and CLI utilities.')
     # Global log level for uvicorn (applies to any subcommand)
     parser.add_argument('--log-level', choices=['critical', 'error', 'warning', 'info', 'debug', 'trace'],
@@ -703,8 +751,12 @@ def main():
     parser_rebin = subparsers.add_parser('rebin', parents=[data_source_args, preview_args], help='Rebin a file directly from the CLI.')
     parser_rebin.add_argument('filename', type=str, help='Name of the nexus file (e.g., sans72222.nxs.ngv)')
     parser_rebin_bins = parser_rebin.add_mutually_exclusive_group()
-    parser_rebin_bins.add_argument('--interval', type=int, default=None, help='Bin interval.')
+    parser_rebin_bins.add_argument('--interval', type=parse_time, default=None, help='Bin interval (seconds). Supports optional units s, ms, us/μs, ns. Default unit is ms.')
     parser_rebin_bins.add_argument('--nbins', type=int, default=None, help='Number of bins (default: 10, used when neither --interval nor --nbins is given).')
+    parser_rebin.add_argument('--start', type=parse_time, default=0.0, help='Start time relative to start (+) or end (-) of measurement: s, ms, us/μs, or ns.')
+    parser_rebin.add_argument('--end', type=parse_time, default=0.0, help='Stop time relative to start (+) or end (-) of measurement: s, ms, us/μs, or ns.')
+    parser_rebin.add_argument('--t0-offset', type=parse_time, default=0.0, help='Start time relative to trigger: s, ms, us/μs, or ns.')
+    parser_rebin.add_argument('--t0-length', type=parse_time, default=0.0, help='Binning duration after T0: s, ms, us/μs, or ns.')
     parser_rebin.add_argument('--events-file', type=str, default=None, help='Reload cleaned events from a previously saved events+nexus file (see "save-events") instead of fetching them live.')
     parser_rebin.add_argument('--split', action='store_true', help='Write a per‑bin ZIP archive (uses nexus_zip) instead of a single rebinned file.')
 
@@ -714,6 +766,12 @@ def main():
     parser_save_events.add_argument('--point', type=int, default=0, help='Point index within the measurement (default: 0)')
     parser_save_events.add_argument('--entry', type=int, default=0, help='Entry index within the nexus file (default: 0)')
     parser_save_events.add_argument('--output', type=str, default=None, help='Copy the resulting events+nexus file to this path.')
+
+    # --- Command: build-client ---
+    parser_client = subparsers.add_parser('build-client', help="Build the web client.")
+    parser_client.add_argument("--no-deps", action="store_true", help="Don't install npm dependencies.")
+    parser_client.add_argument("--sourcemap", action="store_true", help="Generate sourcemaps.")
+    parser_client.add_argument("--cleanup", action="store_true", help="Remove the node_modules directory.")
 
     args = parser.parse_args()
 
@@ -745,7 +803,7 @@ def main():
             open_preview(host=args.host, port=args.port, filename=args.filename, path=args.path)
 
         # Start the server in a busy loop. This never returns.
-        print(f"Starting API and Web server on http://{args.host}:{args.port} ...")
+        print(f"Starting API and Web server on http://{args.host}:{args.port}/static ...")
         uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
 
     elif args.command == "clear":
@@ -768,14 +826,7 @@ def main():
             hst_files=args.hst_files,
             events_file=args.events_file,
         )
-        cli_rebin(
-            args.filename,
-            args.path, 
-            preview=args.preview,
-            interval=args.interval,
-            nbins=args.nbins,
-            split=args.split,
-        )
+        cli_rebin(args)
     elif args.command == "save-events":
         configure_data_source(
             cache=args.cache,
@@ -789,6 +840,13 @@ def main():
             point=args.point,
             entry=args.entry,
             output=args.output,
+        )
+    elif args.command == "build-client":
+        from event_processing.rebinning_client.build_client import build_client
+        build_client(
+            no_deps=args.no_deps,
+            sourcemap=args.sourcemap,
+            cleanup=args.cleanup,
         )
     else:
         parser.print_help()
